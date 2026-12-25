@@ -1,83 +1,96 @@
 #!/usr/bin/env python3
-"""Shh — He's Knocking! — make.fun picture contest entry.
+"""Shh - He's Knocking! entry runner.
 
-Validates the shipped picture (entry.jpg: a complete JPEG within the
-1 MiB cap) and writes it byte-for-byte to /output/entry.png so every
-run is deterministic. Stdlib only, no network.
+The picture ships beside this file as entry.jpg. Running the script
+checks that the picture is one whole 1024x1024 JPEG under the size
+cap, then copies it unchanged to /output/entry.png. The copy is
+byte-for-byte, so repeated runs always produce the same output.
+Only the standard library is used and nothing touches the network.
 """
+
 import os
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "entry.jpg")
-DST = "/output/entry.png"
-CAP = 1024 * 1024  # 1 MiB
+ROOT = os.path.dirname(os.path.abspath(__file__))
+PICTURE = os.path.join(ROOT, "entry.jpg")
+TARGET = "/output/entry.png"
+MAX_BYTES = 1024 * 1024
+WANTED = (1024, 1024)
 
 
-def fail(msg):
-    print(f"error: {msg}", file=sys.stderr)
+def die(reason):
+    sys.stderr.write("entry rejected: " + reason + "\n")
     return 1
 
 
-def check_jpeg(data):
-    """Return None if data is one complete JPEG, else a reason string."""
-    if len(data) < 4:
-        return "file too small to be a JPEG"
-    if data[:2] != b"\xff\xd8":
-        return "missing JPEG SOI marker"
-    if data[-2:] != b"\xff\xd9":
-        return "missing JPEG EOI marker (truncated?)"
-    # Walk marker segments until SOS; entropy data after SOS is opaque.
-    i = 2
-    seen_frame = False
-    while i < len(data) - 1:
-        if data[i] != 0xFF:
-            return f"expected marker at offset {i}"
-        marker = data[i + 1]
-        if marker == 0xD9:  # EOI before any scan
+def scan_jpeg(blob):
+    """Walk the JPEG marker segments; return a problem or None."""
+    if len(blob) < 4:
+        return "too short to be a JPEG"
+    if blob[0:2] != b"\xff\xd8":
+        return "start-of-image marker missing"
+    if blob[-2:] != b"\xff\xd9":
+        return "end-of-image marker missing, file looks cut off"
+    pos = 2
+    frame_seen = False
+    while pos + 1 < len(blob):
+        if blob[pos] != 0xFF:
+            return "marker expected at byte %d" % pos
+        kind = blob[pos + 1]
+        if kind == 0xD9:
             break
-        if marker == 0xDA:  # SOS: scan data runs to the final EOI
-            if not seen_frame:
-                return "scan data before any frame header"
+        if kind == 0xDA:
+            if not frame_seen:
+                return "scan data arrived before any frame header"
             return None
-        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
-            seen_frame = True
-            # SOF payload: precision(1) height(2) width(2) after length.
-            if i + 9 <= len(data):
-                height = (data[i + 5] << 8) | data[i + 6]
-                width = (data[i + 7] << 8) | data[i + 8]
-                if (width, height) != (1024, 1024):
-                    return f"expected 1024x1024, got {width}x{height}"
-        if i + 4 > len(data):
-            return "truncated segment header"
-        seg_len = (data[i + 2] << 8) | data[i + 3]
-        if seg_len < 2 or i + 2 + seg_len > len(data):
-            return "segment length out of bounds"
-        i += 2 + seg_len
-    return "no scan data found"
+        if 0xC0 <= kind <= 0xCF and kind not in (0xC4, 0xC8, 0xCC):
+            frame_seen = True
+            if pos + 9 <= len(blob):
+                height = (blob[pos + 5] << 8) | blob[pos + 6]
+                width = (blob[pos + 7] << 8) | blob[pos + 8]
+                if (width, height) != WANTED:
+                    return "picture is %dx%d, wanted %dx%d" % (
+                        width, height, WANTED[0], WANTED[1])
+        if pos + 4 > len(blob):
+            return "segment header is cut off"
+        seg = (blob[pos + 2] << 8) | blob[pos + 3]
+        if seg < 2 or pos + 2 + seg > len(blob):
+            return "segment length runs past the end of the file"
+        pos += 2 + seg
+    return "no scan data anywhere in the file"
 
 
-def main():
+def load_picture():
+    with open(PICTURE, "rb") as handle:
+        return handle.read()
+
+
+def publish(blob):
+    folder = os.path.dirname(TARGET)
+    os.makedirs(folder, exist_ok=True)
+    staging = TARGET + ".part"
+    with open(staging, "wb") as handle:
+        handle.write(blob)
+    os.replace(staging, TARGET)
+
+
+def run():
     try:
-        with open(SRC, "rb") as fh:
-            data = fh.read()
+        blob = load_picture()
     except OSError as exc:
-        return fail(f"cannot read entry.jpg: {exc}")
-    if not data:
-        return fail("entry.jpg is empty")
-    if len(data) > CAP:
-        return fail(f"entry.jpg is {len(data)} bytes, over the 1 MiB cap")
-    problem = check_jpeg(data)
-    if problem:
-        return fail(f"entry.jpg is not a valid JPEG: {problem}")
-    os.makedirs(os.path.dirname(DST), exist_ok=True)
-    tmp = DST + ".tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-    os.replace(tmp, DST)  # atomic publish
-    print(f"wrote {DST} ({len(data)} bytes)")
+        return die("cannot read entry.jpg (%s)" % exc)
+    if not blob:
+        return die("entry.jpg is empty")
+    if len(blob) > MAX_BYTES:
+        return die("entry.jpg is %d bytes, over the 1 MiB cap" % len(blob))
+    problem = scan_jpeg(blob)
+    if problem is not None:
+        return die(problem)
+    publish(blob)
+    print("wrote %s (%d bytes, %dx%d JPEG)" % (
+        TARGET, len(blob), WANTED[0], WANTED[1]))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run())
